@@ -198,6 +198,17 @@ impl Wal {
             }
         }
 
+        // Cut the bad tail off the file itself, not just out of this replay. Left in
+        // place, every append after recovery lands behind it, and the next replay stops
+        // at the same spot and silently drops all of them.
+        if cursor < bytes.len() {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_len(cursor as u64))
+                .map_err(|_| WalError::Error)?;
+        }
+
         Ok(entries)
     }
 }
@@ -395,6 +406,48 @@ mod tests {
         match &entries[1] {
             WalEntry::Delete { key } => assert_eq!(key, b"foo"),
             _ => panic!("expected Delete"),
+        }
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_writes_after_a_torn_tail_survive_the_next_replay() {
+        let path = PathBuf::from("/tmp/tabula_test_wal_append_after_torn_tail.bin");
+        let _ = std::fs::remove_file(&path);
+
+        // first run: one good entry, then a crash mid-append leaves a partial second one
+        let mut raw = WalEntry::Put {
+            key: b"before".to_vec(),
+            value: b"crash".to_vec(),
+        }
+        .encode();
+        let torn = WalEntry::Put {
+            key: b"torn".to_vec(),
+            value: b"write".to_vec(),
+        }
+        .encode();
+        raw.extend(&torn[..torn.len() - 3]);
+        std::fs::write(&path, &raw).unwrap();
+
+        // restart: same order as Lsm::open, then a new write after recovery
+        let mut wal = Wal::open(&path).unwrap();
+        assert_eq!(Wal::replay(&path).unwrap().len(), 1);
+        wal.append(
+            &WalEntry::Put {
+                key: b"after".to_vec(),
+                value: b"restart".to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+
+        // second restart: the post-recovery write must still be there
+        let entries = Wal::replay(&path).unwrap();
+        assert_eq!(entries.len(), 2, "write made after recovery was lost");
+        match &entries[1] {
+            WalEntry::Put { key, .. } => assert_eq!(key, b"after"),
+            _ => panic!("expected Put"),
         }
 
         std::fs::remove_file(&path).unwrap();
