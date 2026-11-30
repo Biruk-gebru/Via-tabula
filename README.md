@@ -25,7 +25,20 @@ Writing straight to disk in a random order is slow. An LSM tree avoids that by a
 ## Trying it out
 
 ```
-cargo run
-cargo test
+cargo test --workspace
 cargo bench
 ```
+
+## Watching it work
+
+`tabula-scope` is a terminal view of the engine while it runs. You type commands, and it shows where your data goes.
+
+```
+cargo run --release -p tabula-scope -- --flush-kb 8
+```
+
+- `set`, `get` and `del` work like the engine's API. Every `get` shows the path it took: the MemTable, which files the Bloom filter skipped, where the index sent the scan, and how many records it read.
+- `load 5000` writes random keys and `load 5000 seq` writes them in order. Watch the MemTable fill, flush into L0, and get merged into L1 by the background thread.
+- `crash` kills the engine without any cleanup and reopens it, so you can watch the WAL replay bring the MemTable back. `tear` does the same thing halfway through a WAL write and shows the broken bytes getting trimmed.
+
+`--flush-kb` sets how big the MemTable gets before it's flushed (64 KB by default) so flushes happen often enough to see. Data goes in `./tabula-scope-data` unless you pass a directory. The TUI lives in its own crate, so the engine itself still has no runtime dependencies.
