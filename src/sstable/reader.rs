@@ -10,6 +10,16 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+// What a single-file lookup did, for callers that want to show it (tabula-scope's trace
+// panel). All zero/false/None means the Bloom filter rejected the key outright.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ReadTrace {
+    pub bloom_maybe: bool,
+    // byte offset the index sent the scan to; None if the index ruled the key out
+    pub start_offset: Option<u64>,
+    pub records_scanned: usize,
+}
+
 pub struct SsTableReader {
     file: File,
     // sparse index: (key, byte offset of that key's record in the data section)
@@ -127,10 +137,24 @@ impl SsTableReader {
     // file's newest record for the key is a deletion, None only if the key never
     // appears in this file at all.
     pub fn get_raw(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, SsTableError> {
+        self.get_raw_traced(key).map(|(value, _)| value)
+    }
+
+    // get_raw, plus a record of the path the lookup took through this file (Bloom
+    // filter answer, where the index sent the scan, how many records it read). The
+    // trace costs a few integer writes, so get_raw just discards it rather than
+    // keeping a second copy of the lookup.
+    pub fn get_raw_traced(
+        &mut self,
+        key: &[u8],
+    ) -> Result<(Option<Vec<u8>>, ReadTrace), SsTableError> {
+        let mut trace = ReadTrace::default();
+
         // definitely absent: skip the index search and the disk seek entirely
         if !self.filter.may_contain(key) {
-            return Ok(None);
+            return Ok((None, trace));
         }
+        trace.bloom_maybe = true;
 
         let search_result = self
             .index
@@ -143,9 +167,10 @@ impl SsTableReader {
         //   just before it (insertion_point - 1) is where the forward scan must start.
         let start_offset = match search_result {
             Ok(pos) => self.index[pos].1,
-            Err(0) => return Ok(None),
+            Err(0) => return Ok((None, trace)),
             Err(insertion_point) => self.index[insertion_point - 1].1,
         };
+        trace.start_offset = Some(start_offset);
 
         self.file
             .seek(SeekFrom::Start(start_offset))
@@ -175,15 +200,40 @@ impl SsTableReader {
                 .map_err(|_| SsTableError::Io)?;
 
             pos += (4 + key_len + 4 + val_len) as u64;
+            trace.records_scanned += 1;
 
             match record_key.as_slice().cmp(key) {
-                std::cmp::Ordering::Equal => return Ok(Some(record_val)),
-                std::cmp::Ordering::Greater => return Ok(None),
+                std::cmp::Ordering::Equal => return Ok((Some(record_val), trace)),
+                std::cmp::Ordering::Greater => return Ok((None, trace)),
                 std::cmp::Ordering::Less => continue,
             }
         }
 
-        Ok(None)
+        Ok((None, trace))
+    }
+
+    // Smallest and largest key in the file, or None for a file with no records. The
+    // smallest is always the first index checkpoint. The largest needs a read, but only
+    // from the last checkpoint to the end of the data, so ~4 KB instead of the whole file.
+    pub fn key_range(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>, SsTableError> {
+        let (Some((first, _)), Some((_, last_offset))) = (self.index.first(), self.index.last())
+        else {
+            return Ok(None);
+        };
+        let first = first.clone();
+        let last_offset = *last_offset;
+
+        self.file
+            .seek(SeekFrom::Start(last_offset))
+            .map_err(|_| SsTableError::Io)?;
+        let tail = SsTableIter {
+            file: &mut self.file,
+            pos: last_offset,
+            data_end: self.data_end,
+        };
+        let last = tail.last().map(|(key, _)| key).unwrap_or_else(|| first.clone());
+
+        Ok(Some((first, last)))
     }
 
     pub fn iter(&mut self) -> Result<SsTableIter<'_>, SsTableError> {
@@ -304,6 +354,114 @@ mod tests {
         let collected: Vec<(Vec<u8>, Vec<u8>)> = reader.iter().unwrap().collect();
         assert_eq!(collected, expected);
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    fn write_keys(name: &str, count: u32) -> std::path::PathBuf {
+        let path = temp_dir().join(format!("tabula_reader_test_{name}.sst"));
+        let mut writer = SsTableWriter::new(&path, count as usize).unwrap();
+        for i in 0..count {
+            writer
+                .add(format!("key-{i:05}").as_bytes(), format!("val-{i:05}").as_bytes())
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn traced_lookup_reports_bloom_rejection_with_no_scan() {
+        let path = write_keys("trace_bloom", 500);
+        let mut reader = SsTableReader::open(&path).unwrap();
+
+        // 1% false-positive rate: pick a key the filter actually rejects, so this test
+        // checks the reject path rather than depending on one lucky key
+        let rejected = (0..200)
+            .map(|i| format!("absent-{i}").into_bytes())
+            .find(|k| !reader.filter.may_contain(k))
+            .expect("at least one of 200 absent keys must be rejected at a 1% fp rate");
+
+        let (value, trace) = reader.get_raw_traced(&rejected).unwrap();
+        assert_eq!(value, None);
+        assert_eq!(trace, ReadTrace::default(), "a Bloom reject must not touch the index or data");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn traced_lookup_reports_seek_offset_and_scan_length_for_a_hit() {
+        let path = write_keys("trace_hit", 2000);
+        let mut reader = SsTableReader::open(&path).unwrap();
+
+        let (value, trace) = reader.get_raw_traced(b"key-01234").unwrap();
+        assert_eq!(value, Some(b"val-01234".to_vec()));
+        assert!(trace.bloom_maybe);
+
+        // the scan must start at the last checkpoint at or before the key, and read
+        // every record from there up to and including the key itself
+        let checkpoint = reader
+            .index
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_slice() <= b"key-01234".as_slice())
+            .unwrap()
+            .clone();
+        assert_eq!(trace.start_offset, Some(checkpoint.1));
+        let checkpoint_i: u32 = String::from_utf8(checkpoint.0)
+            .unwrap()
+            .trim_start_matches("key-")
+            .parse()
+            .unwrap();
+        assert_eq!(trace.records_scanned, (1234 - checkpoint_i + 1) as usize);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn traced_and_untraced_lookups_agree_on_every_key() {
+        let path = write_keys("trace_agree", 1000);
+        let mut reader = SsTableReader::open(&path).unwrap();
+        for i in (0..1000u32).step_by(7).chain([5000, 99999]) {
+            let key = format!("key-{i:05}").into_bytes();
+            let plain = reader.get_raw(&key).unwrap();
+            let (traced, _) = reader.get_raw_traced(&key).unwrap();
+            assert_eq!(plain, traced, "mismatch for key-{i:05}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn key_range_matches_a_full_scan_across_many_checkpoints() {
+        let path = write_keys("key_range", 3000);
+        let mut reader = SsTableReader::open(&path).unwrap();
+        assert!(reader.index.len() > 1, "need several checkpoints to exercise the tail read");
+
+        let all: Vec<Vec<u8>> = reader.iter().unwrap().map(|(k, _)| k).collect();
+        let expected = (all.first().unwrap().clone(), all.last().unwrap().clone());
+        assert_eq!(reader.key_range().unwrap(), Some(expected));
+
+        // key_range moves the file cursor; a lookup afterwards must still work
+        assert_eq!(reader.get(b"key-00001").unwrap(), Some(b"val-00001".to_vec()));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn key_range_of_a_single_record_file_is_that_key_twice() {
+        let path = write_keys("key_range_one", 1);
+        let mut reader = SsTableReader::open(&path).unwrap();
+        assert_eq!(
+            reader.key_range().unwrap(),
+            Some((b"key-00000".to_vec(), b"key-00000".to_vec()))
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn key_range_of_an_empty_file_is_none() {
+        let path = write_keys("key_range_empty", 0);
+        let mut reader = SsTableReader::open(&path).unwrap();
+        assert_eq!(reader.key_range().unwrap(), None);
         std::fs::remove_file(&path).ok();
     }
 }

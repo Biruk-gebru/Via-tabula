@@ -27,7 +27,14 @@ impl MemTable {
         self.data.insert(key, b"__TOMBSTONE__".to_vec());
     } //store tombstone
 
-    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     pub fn size_bytes(&self) -> usize {
         self.data.iter().map(|(k, v)| k.len() + v.len()).sum()
     }

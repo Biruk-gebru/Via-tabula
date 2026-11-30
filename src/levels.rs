@@ -11,18 +11,8 @@ pub struct LevelManager {
     pub levels: Vec<Vec<PathBuf>>,
 }
 
-// Full-scans a reader to find its smallest and largest key. SSTables don't store this in
-// the footer, so the only way to know it is to walk every record once.
 fn key_range(reader: &mut SsTableReader) -> Result<(Vec<u8>, Vec<u8>), CompactionError> {
-    let mut iter = reader.iter()?;
-    let (first_key, _) = iter.next().ok_or(CompactionError::EmptySsTable)?;
-
-    let mut last_key = first_key.clone();
-    for (key, _) in iter {
-        last_key = key;
-    }
-
-    Ok((first_key, last_key))
+    reader.key_range()?.ok_or(CompactionError::EmptySsTable)
 }
 
 fn ranges_overlap(a: &(Vec<u8>, Vec<u8>), b: &(Vec<u8>, Vec<u8>)) -> bool {

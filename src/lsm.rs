@@ -24,12 +24,51 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::levels::LevelManager;
 use crate::memtable::MemTable;
-use crate::sstable::reader::SsTableReader;
+use crate::sstable::reader::{ReadTrace, SsTableReader};
 use crate::sstable::writer::SsTableError;
 use crate::types::is_tombstone;
 use crate::wal::{Wal, WalEntry, WalError};
 
 const DEFAULT_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024;
+
+pub const WAL_FILE_NAME: &str = "wal.log";
+
+// One stop a traced get made, newest data first. The last step is where the answer came
+// from, unless the key was found nowhere.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TraceStep {
+    MemTable { found: Found },
+    File { level: usize, path: PathBuf, read: ReadTrace, found: Found },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Found {
+    Value,
+    Tombstone,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileStats {
+    pub path: PathBuf,
+    pub bytes: u64,
+    // None only for an SSTable with no records
+    pub key_range: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LsmStats {
+    pub memtable_bytes: usize,
+    pub memtable_entries: usize,
+    pub flush_threshold: usize,
+    pub wal_bytes: u64,
+    // levels[0] is L0 oldest to newest, as LevelManager stores it
+    pub levels: Vec<Vec<FileStats>>,
+}
+
+fn found(value: &[u8]) -> Found {
+    if is_tombstone(value) { Found::Tombstone } else { Found::Value }
+}
 
 #[derive(Debug)]
 pub enum LsmError {
@@ -120,7 +159,7 @@ impl Lsm {
     pub fn open(dir: &Path) -> Result<Self, LsmError> {
         std::fs::create_dir_all(dir).map_err(|_| LsmError::Io)?;
 
-        let wal_path = dir.join("wal.log");
+        let wal_path = dir.join(WAL_FILE_NAME);
         let wal = Wal::open(&wal_path)?;
 
         // rebuild the MemTable from whatever the WAL already holds, in case the
@@ -193,10 +232,30 @@ impl Lsm {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, LsmError> {
+        self.lookup(key, None)
+    }
+
+    // get, plus every stop the lookup made on the way to its answer.
+    pub fn get_traced(&self, key: &[u8]) -> Result<(Option<Vec<u8>>, Vec<TraceStep>), LsmError> {
+        let mut trace = Vec::new();
+        let value = self.lookup(key, Some(&mut trace))?;
+        Ok((value, trace))
+    }
+
+    fn lookup(
+        &self,
+        key: &[u8],
+        mut trace: Option<&mut Vec<TraceStep>>,
+    ) -> Result<Option<Vec<u8>>, LsmError> {
         // MemTable first: it's the only place still-unflushed, most current writes live
         {
             let mem = self.mem.read().unwrap();
-            if let Some(value) = mem.get(key) {
+            let hit = mem.get(key);
+            if let Some(trace) = trace.as_mut() {
+                let found = hit.map(|v| found(v)).unwrap_or(Found::Missing);
+                trace.push(TraceStep::MemTable { found });
+            }
+            if let Some(value) = hit {
                 return Ok(if is_tombstone(value) {
                     None
                 } else {
@@ -208,29 +267,89 @@ impl Lsm {
         let levels = self.levels.read().unwrap();
 
         // L0: files were pushed in append order (oldest at index 0), so newest-to-oldest
-        // means walking the list in reverse
-        if let Some(l0_files) = levels.levels.first() {
-            for path in l0_files.iter().rev() {
-                let mut reader = SsTableReader::open(path)?;
-                if let Some(value) = reader.get_raw(key)? {
-                    return Ok(if is_tombstone(&value) { None } else { Some(value) });
-                }
-            }
-        }
+        // means walking the list in reverse. L1+: each level's files have non-overlapping
+        // ranges, so at most one file per level can actually hold the key; get_raw's
+        // Bloom filter check makes checking every file in a level cheap for the ones
+        // that don't.
+        let newest_first = levels.levels.iter().enumerate().flat_map(|(level, files)| {
+            let files: Box<dyn Iterator<Item = &PathBuf>> = if level == 0 {
+                Box::new(files.iter().rev())
+            } else {
+                Box::new(files.iter())
+            };
+            files.map(move |path| (level, path))
+        });
 
-        // L1+: each level's files have non-overlapping ranges, so at most one file per
-        // level can actually hold the key; get_raw's Bloom filter check makes checking
-        // every file in a level cheap for the ones that don't
-        for level in levels.levels.iter().skip(1) {
-            for path in level {
-                let mut reader = SsTableReader::open(path)?;
-                if let Some(value) = reader.get_raw(key)? {
-                    return Ok(if is_tombstone(&value) { None } else { Some(value) });
-                }
+        for (level, path) in newest_first {
+            let mut reader = SsTableReader::open(path)?;
+            let (value, read) = reader.get_raw_traced(key)?;
+            if let Some(trace) = trace.as_mut() {
+                let found = value.as_deref().map(found).unwrap_or(Found::Missing);
+                trace.push(TraceStep::File { level, path: path.clone(), read, found });
+            }
+            if let Some(value) = value {
+                return Ok(if is_tombstone(&value) { None } else { Some(value) });
             }
         }
 
         Ok(None)
+    }
+
+    // A point-in-time picture of the engine for display. Each file is opened to read
+    // its key range while the levels read lock is held, so compaction can't delete a
+    // file out from under it.
+    pub fn stats(&self) -> Result<LsmStats, LsmError> {
+        let (memtable_bytes, memtable_entries) = {
+            let mem = self.mem.read().unwrap();
+            (mem.size_bytes(), mem.len())
+        };
+        let wal_bytes = std::fs::metadata(self.dir.join(WAL_FILE_NAME))
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let levels = self.levels.read().unwrap();
+        let mut level_stats = Vec::with_capacity(levels.levels.len());
+        for files in &levels.levels {
+            let mut file_stats = Vec::with_capacity(files.len());
+            for path in files {
+                let bytes = std::fs::metadata(path).map_err(|_| LsmError::Io)?.len();
+                let key_range = SsTableReader::open(path)?.key_range()?;
+                file_stats.push(FileStats { path: path.clone(), bytes, key_range });
+            }
+            level_stats.push(file_stats);
+        }
+
+        Ok(LsmStats {
+            memtable_bytes,
+            memtable_entries,
+            flush_threshold: self.flush_threshold,
+            wal_bytes,
+            levels: level_stats,
+        })
+    }
+
+    // Lower thresholds flush sooner. tabula-scope uses this so flushes and compactions
+    // happen after a few hundred writes instead of 4 MB worth.
+    pub fn with_flush_threshold(mut self, bytes: usize) -> Self {
+        self.flush_threshold = bytes;
+        self
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    // Leaves the engine exactly as a killed process would: whatever is in the MemTable
+    // stays unflushed, the WAL is never synced or closed, and no destructor runs. The
+    // one thing it does first is stop the compaction thread, which a real crash would
+    // kill too. A bare mem::forget would leave it running against the same directory,
+    // racing whatever Lsm gets opened there next.
+    pub fn simulate_crash(mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.compaction_thread.take() {
+            let _ = handle.join();
+        }
+        std::mem::forget(self);
     }
 
     pub fn delete(&self, key: Vec<u8>) -> Result<(), LsmError> {
@@ -594,6 +713,209 @@ mod tests {
                 Some(value.clone()),
                 "key {:?} missing or wrong after crash recovery",
                 String::from_utf8_lossy(key)
+            );
+        }
+
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Small enough that a few hundred short writes cross it, so these tests can produce
+    // real flushes without 4 MB values.
+    const SMALL_THRESHOLD: usize = 4 * 1024;
+
+    fn fill(lsm: &Lsm, prefix: &str, count: u32) {
+        for i in 0..count {
+            lsm.set(
+                format!("{prefix}-{i:05}").into_bytes(),
+                format!("value-{i:05}").into_bytes(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn stats_track_the_memtable_and_wal_before_any_flush() {
+        let dir = test_dir("stats_memtable");
+        let lsm = Lsm::open(&dir).unwrap();
+        lsm.set(b"a".to_vec(), b"1".to_vec()).unwrap();
+        lsm.set(b"b".to_vec(), b"22".to_vec()).unwrap();
+        lsm.delete(b"a".to_vec()).unwrap();
+
+        let stats = lsm.stats().unwrap();
+        assert_eq!(stats.memtable_entries, 2, "a delete overwrites, it doesn't add");
+        assert_eq!(stats.memtable_bytes, 1 + b"__TOMBSTONE__".len() + 1 + 2);
+        assert_eq!(stats.flush_threshold, DEFAULT_FLUSH_THRESHOLD);
+        assert!(stats.wal_bytes > 0, "three appends must be in the WAL");
+        assert!(stats.levels.iter().all(|files| files.is_empty()));
+
+        drop(lsm);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stats_show_a_flushed_file_with_its_key_range_and_an_emptied_wal() {
+        let dir = test_dir("stats_flush");
+        let lsm = Lsm::open(&dir).unwrap().with_flush_threshold(SMALL_THRESHOLD);
+        // each write is ~20 bytes, so 300 of them cross 4 KB exactly once
+        fill(&lsm, "key", 300);
+
+        let stats = lsm.stats().unwrap();
+        assert_eq!(stats.levels[0].len(), 1, "exactly one flush expected");
+        let file = &stats.levels[0][0];
+        assert_eq!(file.bytes, std::fs::metadata(&file.path).unwrap().len());
+        let (min, max) = file.key_range.clone().unwrap();
+        assert_eq!(min, b"key-00000".to_vec());
+        assert!(max.as_slice() > b"key-00100".as_slice());
+        assert!(stats.memtable_bytes < SMALL_THRESHOLD, "flush must reset the MemTable");
+        assert!(
+            stats.wal_bytes < SMALL_THRESHOLD as u64,
+            "flush must truncate the WAL; only post-flush writes may remain"
+        );
+
+        drop(lsm);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn traced_get_from_the_memtable_is_a_single_step() {
+        let dir = test_dir("trace_memtable");
+        let lsm = Lsm::open(&dir).unwrap();
+        lsm.set(b"live".to_vec(), b"v".to_vec()).unwrap();
+        lsm.set(b"dead".to_vec(), b"v".to_vec()).unwrap();
+        lsm.delete(b"dead".to_vec()).unwrap();
+
+        assert_eq!(
+            lsm.get_traced(b"live").unwrap(),
+            (Some(b"v".to_vec()), vec![TraceStep::MemTable { found: Found::Value }])
+        );
+        assert_eq!(
+            lsm.get_traced(b"dead").unwrap(),
+            (None, vec![TraceStep::MemTable { found: Found::Tombstone }])
+        );
+        assert_eq!(
+            lsm.get_traced(b"never").unwrap(),
+            (None, vec![TraceStep::MemTable { found: Found::Missing }])
+        );
+
+        drop(lsm);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn traced_get_walks_l0_newest_first_and_stops_at_a_tombstone() {
+        let dir = test_dir("trace_tombstone");
+        let lsm = Lsm::open(&dir).unwrap().with_flush_threshold(SMALL_THRESHOLD);
+
+        // file A holds name = biruk
+        lsm.set(b"name".to_vec(), b"biruk".to_vec()).unwrap();
+        fill(&lsm, "pad-a", 300);
+        // file B, newer, holds the tombstone
+        lsm.delete(b"name".to_vec()).unwrap();
+        fill(&lsm, "pad-b", 300);
+
+        let stats = lsm.stats().unwrap();
+        assert!(stats.levels[0].len() >= 2, "setup must flush at least twice");
+        // "name" was the first write, so its value sits in the oldest L0 file
+        let oldest = &stats.levels[0][0].path;
+
+        let (value, trace) = lsm.get_traced(b"name").unwrap();
+        assert_eq!(value, None, "the deleted value must not come back");
+        assert_eq!(trace[0], TraceStep::MemTable { found: Found::Missing });
+
+        let file_steps: Vec<_> = trace[1..]
+            .iter()
+            .map(|step| match step {
+                TraceStep::File { level, path, read, found } => (*level, path, read, *found),
+                other => panic!("expected a file step, got {other:?}"),
+            })
+            .collect();
+        let paths: Vec<_> = file_steps.iter().map(|(_, p, _, _)| *p).collect();
+        let mut newest_first = paths.clone();
+        newest_first.sort_by(|a, b| b.cmp(a));
+        assert_eq!(paths, newest_first, "L0 must be checked newest first");
+
+        let (last, earlier) = file_steps.split_last().unwrap();
+        assert_eq!(last.0, 0);
+        assert_eq!(last.3, Found::Tombstone, "the walk must stop at the tombstone: {trace:?}");
+        assert!(last.2.bloom_maybe && last.2.records_scanned >= 1);
+        assert!(earlier.iter().all(|(_, _, _, found)| *found == Found::Missing));
+        assert!(!paths.contains(&oldest), "the file holding the old value must never be read");
+
+        drop(lsm);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn traced_get_for_an_absent_key_visits_every_file_and_finds_nothing() {
+        let dir = test_dir("trace_absent");
+        let lsm = Lsm::open(&dir).unwrap().with_flush_threshold(SMALL_THRESHOLD);
+        fill(&lsm, "a", 300);
+        fill(&lsm, "b", 300);
+        let file_count: usize = lsm.stats().unwrap().levels.iter().map(Vec::len).sum();
+        assert!(file_count >= 2);
+
+        let (value, trace) = lsm.get_traced(b"zzz-not-here").unwrap();
+        assert_eq!(value, None);
+        assert_eq!(trace.len(), 1 + file_count);
+        for step in &trace[1..] {
+            assert!(matches!(step, TraceStep::File { found: Found::Missing, .. }));
+        }
+
+        drop(lsm);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn get_and_get_traced_always_agree() {
+        let dir = test_dir("trace_agree");
+        let lsm = Lsm::open(&dir).unwrap().with_flush_threshold(SMALL_THRESHOLD);
+        fill(&lsm, "key", 900);
+        for i in (0..900u32).step_by(50) {
+            lsm.delete(format!("key-{i:05}").into_bytes()).unwrap();
+        }
+        for i in (0..1000u32).step_by(7) {
+            let key = format!("key-{i:05}").into_bytes();
+            assert_eq!(lsm.get(&key).unwrap(), lsm.get_traced(&key).unwrap().0, "key-{i:05}");
+        }
+
+        drop(lsm);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn simulate_crash_keeps_flushed_and_unflushed_writes_and_stops_compaction() {
+        let dir = test_dir("simulate_crash");
+        let lsm = Lsm::open(&dir).unwrap().with_flush_threshold(SMALL_THRESHOLD);
+        fill(&lsm, "key", 1000); // several flushes, plus a tail still in the MemTable
+        let before = lsm.stats().unwrap();
+        assert!(before.memtable_entries > 0, "setup must leave unflushed writes");
+
+        lsm.simulate_crash();
+
+        // the old compaction thread must be gone: if it were still polling it could
+        // rewrite these files under the next Lsm, so nothing may change in the
+        // directory while no engine is open
+        let listing = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let files_after_crash = listing(&dir);
+        thread::sleep(COMPACTION_POLL_INTERVAL * 3);
+        assert_eq!(listing(&dir), files_after_crash, "a crashed engine must not keep compacting");
+
+        let reopened = Lsm::open(&dir).unwrap();
+        let after = reopened.stats().unwrap();
+        assert_eq!(after.memtable_entries, before.memtable_entries, "WAL replay must rebuild the MemTable");
+        for i in 0..1000u32 {
+            assert_eq!(
+                reopened.get(format!("key-{i:05}").as_bytes()).unwrap(),
+                Some(format!("value-{i:05}").into_bytes()),
+                "key-{i:05} lost across the crash"
             );
         }
 
