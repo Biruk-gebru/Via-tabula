@@ -1,0 +1,9 @@
+[package]
+name = "tabula-scope"
+version = "0.1.0"
+edition = "2024"
+description = "A live terminal view of a Tabula LSM tree: type commands, watch data move, crash it, watch it recover"
+
+[dependencies]
+tabula = { path = ".." }
+ratatui = "0.30.0"

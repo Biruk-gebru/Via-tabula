@@ -17,3 +17,6 @@ debug = true
 
 [profile.release]
 debug = true
+
+[workspace]
+members = ["tabula-scope"]
