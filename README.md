@@ -33,6 +33,8 @@ cargo bench
 
 `tabula-scope` is a terminal view of the engine while it runs. You type commands, and it shows where your data goes.
 
+![tabula-scope after loading 3,000 keys and a torn-write crash: the MemTable and WAL bars, two merged L1 files, a traced get for "name", and the flush, compaction, crash and recovery events](docs/tabula-scope.png)
+
 ```
 cargo run --release -p tabula-scope -- --flush-kb 8
 ```
