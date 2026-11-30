@@ -225,6 +225,7 @@ pub fn trace_lines(view: &GetView) -> Vec<Line<'static>> {
     while let Some(step) = steps.next() {
         let line = match step {
             TraceStep::MemTable { found } => Line::from(vec![muted("   memtable           "), outcome(*found)]),
+            TraceStep::Flushing { found } => Line::from(vec![muted("   memtable (flushing) "), outcome(*found)]),
             TraceStep::File { level, path, read, .. } if !read.bloom_maybe => {
                 let mut skipped = vec![short_name(path)];
                 while let Some(TraceStep::File { level: l, path, read, .. }) = steps.peek() {

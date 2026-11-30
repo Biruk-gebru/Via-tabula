@@ -38,6 +38,8 @@ pub const WAL_FILE_NAME: &str = "wal.log";
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceStep {
     MemTable { found: Found },
+    // the MemTable that is mid-flush, still readable until its file reaches L0
+    Flushing { found: Found },
     File { level: usize, path: PathBuf, read: ReadTrace, found: Found },
 }
 
@@ -90,6 +92,10 @@ impl From<SsTableError> for LsmError {
 pub struct Lsm {
     dir: PathBuf,
     mem: RwLock<MemTable>,
+    // The MemTable currently being written to disk. Without it, a flushed MemTable's
+    // data is in neither the MemTable nor L0 between the swap and the file landing,
+    // and reads in that window see written keys as missing.
+    flushing: RwLock<Option<Arc<MemTable>>>,
     wal: Mutex<Wal>,
     // Arc, not a bare RwLock: the background compaction thread needs to keep touching
     // this after open() returns and the caller moves/owns the returned Lsm, so this
@@ -196,6 +202,7 @@ impl Lsm {
         Ok(Lsm {
             dir: dir.to_path_buf(),
             mem: RwLock::new(mem),
+            flushing: RwLock::new(None),
             wal: Mutex::new(wal),
             levels,
             flush_threshold: DEFAULT_FLUSH_THRESHOLD,
@@ -261,6 +268,18 @@ impl Lsm {
                 } else {
                     Some(value.clone())
                 });
+            }
+        }
+
+        let flushing = self.flushing.read().unwrap().clone();
+        if let Some(flushing) = flushing {
+            let hit = flushing.get(key);
+            if let Some(trace) = trace.as_mut() {
+                let found = hit.map(|v| found(v)).unwrap_or(Found::Missing);
+                trace.push(TraceStep::Flushing { found });
+            }
+            if let Some(value) = hit {
+                return Ok(if is_tombstone(value) { None } else { Some(value.clone()) });
             }
         }
 
@@ -385,18 +404,29 @@ impl Lsm {
         // mem) avoids a deadlock between this and them.
         let mut wal = self.wal.lock().unwrap();
 
-        // swap the full MemTable out for an empty one
+        // Swap the full MemTable out for an empty one, publishing it as the flushing
+        // MemTable in the same step so reads never lose sight of it. The size check
+        // is repeated here, under the lock: two writers can both see the threshold
+        // crossed, and whichever gets here second would otherwise flush the handful
+        // of writes that landed since, as a needless tiny (or empty) SSTable.
         let old_mem = {
             let mut mem = self.mem.write().unwrap();
-            std::mem::replace(&mut *mem, MemTable::new())
+            if mem.size_bytes() < self.flush_threshold {
+                return Ok(());
+            }
+            let old = Arc::new(std::mem::replace(&mut *mem, MemTable::new()));
+            *self.flushing.write().unwrap() = Some(Arc::clone(&old));
+            old
         };
 
         old_mem.flush(&path)?;
         wal.truncate()?;
         drop(wal);
 
-        let mut levels = self.levels.write().unwrap();
-        levels.add_l0_file(path);
+        // the file goes into L0 before the flushing MemTable is cleared, so a reader
+        // that finds no flushing MemTable is guaranteed to find the file
+        self.levels.write().unwrap().add_l0_file(path);
+        *self.flushing.write().unwrap() = None;
 
         Ok(())
     }
@@ -920,6 +950,105 @@ mod tests {
         }
 
         drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_never_disappears_from_reads_while_its_memtable_is_being_flushed() {
+        // Between the MemTable swap and the new file landing in L0, the flushed data
+        // used to be in neither place, so a concurrent get briefly saw the key as
+        // missing. Hammer that window: one writer forcing flushes, readers checking a
+        // key that was written once, before any of it, and never touched again.
+        let dir = test_dir("flush_read_gap");
+        let lsm = Arc::new(Lsm::open(&dir).unwrap().with_flush_threshold(SMALL_THRESHOLD));
+        let stop = Arc::new(AtomicBool::new(false));
+        let misses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let writer = {
+            let (lsm, stop) = (Arc::clone(&lsm), Arc::clone(&stop));
+            thread::spawn(move || {
+                // the first write: lands in the first flush along with the filler
+                lsm.set(b"anchor".to_vec(), b"here".to_vec()).unwrap();
+                let mut i = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    lsm.set(format!("fill-{i:08}").into_bytes(), vec![b'x'; 64]).unwrap();
+                    i += 1;
+                }
+            })
+        };
+        // let the anchor get written before readers start
+        while lsm.get(b"anchor").unwrap().is_none() {
+            thread::yield_now();
+        }
+
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (lsm, stop, misses) = (Arc::clone(&lsm), Arc::clone(&stop), Arc::clone(&misses));
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if lsm.get(b"anchor").unwrap().is_none() {
+                            misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        thread::sleep(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        let flushes: usize = lsm.stats().unwrap().levels.iter().map(Vec::len).sum();
+        assert!(flushes > 0, "the writer must have forced flushes for this test to mean anything");
+        assert_eq!(misses.load(Ordering::Relaxed), 0, "reads saw a written key as missing during a flush");
+
+        drop(readers_done(lsm));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn readers_done(lsm: Arc<Lsm>) -> Lsm {
+        Arc::try_unwrap(lsm).ok().expect("all threads joined")
+    }
+
+    #[test]
+    fn racing_writers_never_flush_a_tiny_or_empty_memtable() {
+        // Several writers can see the threshold crossed at once. Only the first one
+        // to take the WAL lock may flush; the rest must find the fresh MemTable under
+        // the threshold and back off, or they write near-empty SSTables (and a fully
+        // empty one makes every later compaction fail).
+        let dir = test_dir("racing_flushes");
+        let lsm = Arc::new(Lsm::open(&dir).unwrap().with_flush_threshold(SMALL_THRESHOLD));
+        let writers: Vec<_> = (0..6)
+            .map(|w| {
+                let lsm = Arc::clone(&lsm);
+                thread::spawn(move || {
+                    for i in 0..2000u32 {
+                        lsm.set(format!("w{w}-{i:05}").into_bytes(), vec![b'v'; 16]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+
+        let stats = lsm.stats().unwrap();
+        let l0 = &stats.levels[0];
+        assert!(!l0.is_empty() || !stats.levels[1].is_empty(), "the writers must have flushed");
+        for file in stats.levels.iter().flatten() {
+            assert!(file.key_range.is_some(), "empty SSTable {:?}", file.path);
+            assert!(
+                file.bytes >= SMALL_THRESHOLD as u64,
+                "{:?} is {} bytes, smaller than one full MemTable",
+                file.path,
+                file.bytes
+            );
+        }
+
+        drop(readers_done(lsm));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
