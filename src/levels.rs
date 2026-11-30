@@ -100,8 +100,10 @@ impl LevelManager {
             }
         }
 
-        // L0 readers first so they win ties over L1 in merge_sstables (most recently
-        // flushed data wins on an overlapping key)
+        // merge_sstables keeps the lowest index on a tied key, so order inputs newest
+        // first: L0 newest to oldest (levels[0] is appended in flush order, oldest at
+        // index 0, hence the reverse), then L1, which is older than all of L0
+        l0_readers.reverse();
         let mut readers = l0_readers;
         readers.extend(overlapping_l1_readers);
 
@@ -159,8 +161,9 @@ mod tests {
     #[test]
     fn compact_merges_l0_into_l1_and_clears_l0() {
         let mut manager = LevelManager::new();
-        manager.add_l0_file(build_sstable("compact_0", "apple", "newest"));
-        manager.add_l0_file(build_sstable("compact_1", "apple", "stale"));
+        // added in flush order, like Lsm::flush_memtable does: the later file is newer
+        manager.add_l0_file(build_sstable("compact_0", "apple", "stale"));
+        manager.add_l0_file(build_sstable("compact_1", "apple", "newest"));
         manager.add_l0_file(build_sstable("compact_2", "banana", "banana-val"));
         manager.add_l0_file(build_sstable("compact_3", "cherry", "cherry-val"));
 
