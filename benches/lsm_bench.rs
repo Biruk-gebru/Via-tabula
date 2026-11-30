@@ -24,9 +24,8 @@
 //                                                    over the tree, sequential ones only
 //                                                    ever insert at the current max)
 //   get_key_present                    ~41.2 ns
-//   get_key_absent_bloom_filter_path   ~42.9 ns    (essentially identical to present -
-//                                                    not what naive intuition expects
-//                                                    from "the Bloom filter skips work")
+//   get_key_absent_bloom_filter_path   ~42.9 ns    (identical because both were answered
+//                                                    from the MemTable; see below)
 //   memtable_flush_1000_keys           ~73.2 µs
 //
 // Flamegraph of memtable_flush_1000_keys (via a dedicated src/bin/profile_flush.rs
@@ -51,6 +50,17 @@
 // single real syscall. Re-measured: memtable_flush_1000_keys ~59.6 µs, a ~9.3% drop
 // (p = 0.00, "Performance has improved"). This is the one that actually targeted the
 // real bottleneck (syscall count, not userspace copy count).
+//
+// 4. A benchmark can skip the code it's named after. The two get benchmarks above
+//    inserted 1000 keys (~14 KB), never reached the 4 MB flush threshold, and so never
+//    touched an SSTable or its Bloom filter. The 42 ns gave it away: any file access
+//    costs microseconds. Fixed by flushing the keys to disk before timing
+//    (lsm_with_keys_on_disk):
+//      get_key_present_on_disk          ~157 us
+//      get_key_absent_on_disk           ~9.6 us     (~16x faster: the Bloom filter now
+//                                                    skips the data scan for real)
+//    Both still pay for opening the file and reading its footer, filter and index on
+//    every call, since Lsm::get opens a fresh SsTableReader each time.
 //
 // M10 task 4: Wal::append sync=false vs sync=true (fdatasync after every write):
 //   wal_append_sync_false   ~1.40 µs
@@ -130,15 +140,27 @@ fn bench_set_random(c: &mut Criterion) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-fn bench_get_present(c: &mut Criterion) {
-    let dir = bench_dir("get_present");
+// 1000 small keys are ~14 KB, far under the 4 MB flush threshold, so without the filler
+// write below every key stays in the MemTable and both get benchmarks measure nothing but
+// a BTreeMap lookup: the SSTable read path and its Bloom filter never run. That's how the
+// original M9 numbers came out at ~42 ns for both. The filler pushes the MemTable over
+// the threshold so the 1000 keys are flushed to an L0 file before timing starts.
+fn lsm_with_keys_on_disk(name: &str) -> (PathBuf, Lsm) {
+    let dir = bench_dir(name);
     let lsm = Lsm::open(&dir).unwrap();
     for i in 0..1000u32 {
         lsm.set(format!("key-{i:05}").into_bytes(), b"value".to_vec())
             .unwrap();
     }
+    lsm.set(b"~filler".to_vec(), vec![0u8; 4 * 1024 * 1024])
+        .unwrap();
+    (dir, lsm)
+}
 
-    c.bench_function("get_key_present", |b| {
+fn bench_get_present(c: &mut Criterion) {
+    let (dir, lsm) = lsm_with_keys_on_disk("get_present");
+
+    c.bench_function("get_key_present_on_disk", |b| {
         b.iter(|| {
             black_box(lsm.get(black_box(b"key-00500")).unwrap());
         });
@@ -148,15 +170,10 @@ fn bench_get_present(c: &mut Criterion) {
 }
 
 fn bench_get_absent(c: &mut Criterion) {
-    let dir = bench_dir("get_absent");
-    let lsm = Lsm::open(&dir).unwrap();
-    for i in 0..1000u32 {
-        lsm.set(format!("key-{i:05}").into_bytes(), b"value".to_vec())
-            .unwrap();
-    }
+    let (dir, lsm) = lsm_with_keys_on_disk("get_absent");
 
-    // this key was never inserted, so every call takes the Bloom-filter-says-no path
-    c.bench_function("get_key_absent_bloom_filter_path", |b| {
+    // this key was never inserted, so the Bloom filter rejects it before the data scan
+    c.bench_function("get_key_absent_on_disk", |b| {
         b.iter(|| {
             black_box(lsm.get(black_box(b"this-key-does-not-exist")).unwrap());
         });
